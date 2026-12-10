@@ -751,3 +751,28 @@ def test_existing_assembly_added_to_the_po_unchanged_gets_lead_and_email():
     assert asm["asm-e1"][pa.ASM["quantity"]] == 5  # nothing else changed
     to, cc, subject, body = mailer.sent[-1]
     assert to == ["ayush@x.com"] and "- E-1 – Existing one (qty 5)\n" in body and "- K-1 – Kit part (qty 3)" in body
+
+
+def test_company_is_written_on_new_and_updated_assemblies():
+    items = submittable_items() + [line_item("z", partNumber="Q-9", partName="Plate", quantity=1, project="Proj B")]
+    glide = with_existing(FakeGlide(items))
+    glide.tables[pa.ALL_PROJECTS_TABLE][0][pa.PROJECT_COMPANY] = "Proj Co"  # Proj A's row now says "Proj Co A"
+    glide.tables[pa.PO_TABLE][0][pa.PO_PROJECTS] = "Proj Co A, Proj B"
+    for row in glide.tables[pa.LINE_ITEMS_TABLE][:4]:
+        row[pa.LI["project"]] = "Proj Co A"
+    for row in glide.tables[pa.ASSEMBLIES_TABLE]:
+        if row[pa.ASM["project"]] == "Proj A":
+            row[pa.ASM["project"]] = "Proj Co A"
+    res = client_for(glide).post(f"/po-assemblies/{PO}/submit", json={"existingChanges": [{"key": "a:asm-e1", "inPo": True}]})
+    assert res.status_code == 200, res.text
+    company = pa.ASM["company"]
+    by_part = {a[pa.ASM["partNumber"]]: a for a in glide.tables[pa.ASSEMBLIES_TABLE]}
+    assert by_part["P-100"][company] == "Proj Co"  # from its All projects row
+    assert by_part["Fasteners"][company] == "Proj Co"
+    assert by_part["Q-9"][company] == "Proj"
+    assert by_part["E-1"][company] == "Proj Co"  # existing, added with +
+    assert company not in by_part["Z-1"]
+
+
+def test_company_falls_back_to_the_project_name_without_its_sequence():
+    assert pa.project_companies([], ["Imperial 2.1", "Tata Motors 5", "Solo"]) == {"imperial 2.1": "Imperial", "tata motors 5": "Tata Motors"}

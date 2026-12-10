@@ -135,6 +135,7 @@ ASM = {
     "internalPoc": "HqYCY",
     "projectLead": "EFeaI",
     "shipmentMode": "7T9Ob",
+    "company": "Z3Kqh",
 }
 
 # Child Parts table
@@ -742,7 +743,8 @@ def existing_mutations(item, quantity=None, part_name=None, remove=False, detail
 EMPTY_EXISTING = {"items": [], "groups": []}
 
 
-def build_submit_plan(items, projects, existing=EMPTY_EXISTING, changes=(), poc="", leads=None, shipment_mode=""):
+def build_submit_plan(items, projects, existing=EMPTY_EXISTING, changes=(), poc="", leads=None, shipment_mode="",
+                      companies=None):
     """
     Turns the PO's line items into Glide work.
 
@@ -760,10 +762,11 @@ def build_submit_plan(items, projects, existing=EMPTY_EXISTING, changes=(), poc=
     "currentStatus"?, "mfgStartDate"?, "dispatchDate"?, "inPo"?}]; "inPo" (added to this PO with +)
     makes it part of the publish even with nothing changed. `poc` (the publisher's email) becomes
     the Internal POC of every assembly created. `leads` (parse_project_leads) sets the Project
-    lead of every assembly created or updated, by project, and `shipment_mode` (the PO's) their
-    Shipment mode.
+    lead of every assembly created or updated, by project, `shipment_mode` (the PO's) their
+    Shipment mode and `companies` (project_companies) their Company.
     """
     leads = leads or {}
+    companies = companies or {}
 
     def lead_email(project):
         return (leads.get(project_key(project)) or {}).get("email", "")
@@ -775,6 +778,8 @@ def build_submit_plan(items, projects, existing=EMPTY_EXISTING, changes=(), poc=
             values[ASM["projectLead"]] = lead_email(project)
         if shipment_mode:
             values[ASM["shipmentMode"]] = shipment_mode
+        if companies.get(project_key(project)):
+            values[ASM["company"]] = companies[project_key(project)]
         return values
 
     def set_po_fields(row_id, project):
@@ -1098,6 +1103,23 @@ def project_row_name(row):
     if isinstance(sequence, float) and sequence.is_integer():
         sequence = int(sequence)
     return f"{_text(row.get(PROJECT_COMPANY))} {_text(sequence)}".strip()
+
+
+def project_companies(project_rows, projects):
+    """
+    Each project's company, e.g. "Imperial 2.1" -> "Imperial": from its All projects row, else the
+    name without its last word (the sequence).
+    """
+    by_name = {project_key(project_row_name(row)): _text(row.get(PROJECT_COMPANY)) for row in project_rows}
+    companies = {}
+    for project in projects:
+        company = by_name.get(project_key(project))
+        if not company:
+            words = _text(project).split()
+            company = " ".join(words[:-1]) if len(words) > 1 else ""
+        if company:
+            companies[project_key(project)] = company
+    return companies
 
 
 def project_visibility_mutations(project_rows, projects):
@@ -1440,7 +1462,9 @@ async def submit_po_assemblies(
 
     async with _lock(po_row_id):
         try:
-            items, po = await asyncio.gather(_load_items(glide, po_row_id), _load_po(glide, po_row_id))
+            items, po, project_rows = await asyncio.gather(
+                _load_items(glide, po_row_id), _load_po(glide, po_row_id), glide.query(ALL_PROJECTS_TABLE)
+            )
             if po is None:
                 return _error(404, "Purchase order not found")
             existing, existing_drawings = await _load_existing(glide, po)
@@ -1449,9 +1473,10 @@ async def submit_po_assemblies(
             return _error(502, f"Could not load from Glide: {e}")
 
         leads = parse_project_leads(po.get(PO_PROJECT_LEADS))
+        po_projects = parse_projects(po.get(PO_PROJECTS))
         units, errors = build_submit_plan(
-            items, parse_projects(po.get(PO_PROJECTS)), existing, changes, poc=submitted_by, leads=leads,
-            shipment_mode=_text(po.get(PO_SHIPMENT_MODE)),
+            items, po_projects, existing, changes, poc=submitted_by, leads=leads,
+            shipment_mode=_text(po.get(PO_SHIPMENT_MODE)), companies=project_companies(project_rows, po_projects),
         )
         if errors:
             return _error(400, "Fix the highlighted rows before submitting", rowErrors=errors)
@@ -1518,7 +1543,7 @@ async def submit_po_assemblies(
                 if unit["project"] not in touched:
                     touched.append(unit["project"])
             try:
-                visibility, missing = project_visibility_mutations(await glide.query(ALL_PROJECTS_TABLE), touched)
+                visibility, missing = project_visibility_mutations(project_rows, touched)
                 if missing:
                     warnings.append(f"Not found in All projects, so Browser Visibility was not set: {', '.join(missing)}")
                 if processes or visibility:

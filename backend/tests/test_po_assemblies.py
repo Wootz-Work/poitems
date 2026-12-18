@@ -33,6 +33,7 @@ class FakeGlide:
             pa.CHILD_PARTS_TABLE: [],
             pa.DRAWINGS_TABLE: [],
             pa.PROCESS_ASSEMBLY_TABLE: [],
+            pa.SHIPMENT_LOTS_TABLE: [],
             pa.ALL_PROJECTS_TABLE: [
                 {"$rowID": "prj-a", pa.PROJECT_COMPANY: "Proj", pa.PROJECT_SEQUENCE: "A", pa.PROJECT_BROWSER_VISIBILITY: False},
                 {"$rowID": "prj-b", pa.PROJECT_COMPANY: "Proj", pa.PROJECT_SEQUENCE: "B"},
@@ -776,3 +777,86 @@ def test_company_is_written_on_new_and_updated_assemblies():
 
 def test_company_falls_back_to_the_project_name_without_its_sequence():
     assert pa.project_companies([], ["Imperial 2.1", "Tata Motors 5", "Solo"]) == {"imperial 2.1": "Imperial", "tata motors 5": "Tata Motors"}
+
+
+def lots_of(glide):
+    return glide.tables[pa.SHIPMENT_LOTS_TABLE]
+
+
+def test_new_assemblies_get_lot_1_and_child_parts_get_none():
+    glide = FakeGlide(submittable_items())
+    glide.tables[pa.PO_TABLE][0][pa.PO_SHIPMENT_MODE] = "Sea"
+    res = client_for(glide).post(f"/po-assemblies/{PO}/submit", json={"user": "dev@x.com"})
+    assert res.status_code == 200 and not any("Shipment Lot" in w for w in res.json()["warnings"])
+    assemblies, lots = glide.tables[pa.ASSEMBLIES_TABLE], lots_of(glide)
+    assert len(glide.tables[pa.CHILD_PARTS_TABLE]) > 0
+    assert [l[pa.LOT["assemblyRowId"]] for l in lots] == [a["$rowID"] for a in assemblies]
+    for assembly, lot in zip(assemblies, lots):
+        assert lot[pa.LOT["lotNumber"]] == "1"
+        assert lot[pa.LOT["createdBy"]] == "dev@x.com" and lot[pa.LOT["createdAt"]].endswith("Z")
+        assert lot[pa.LOT["shipmentMode"]] == "Sea"
+        for key in pa.LOT_COPIED_FIELDS:
+            assert lot[pa.LOT[key]] == assembly[pa.ASM[key]], key
+
+
+def existing_assembly_glide(lot_count):
+    glide = FakeGlide([])
+    glide.tables[pa.ASSEMBLIES_TABLE].append({
+        "$rowID": "asm", pa.ASM["project"]: "Proj A", pa.ASM["partNumber"]: "E-1", pa.ASM["partName"]: "Old",
+        pa.ASM["quantity"]: 5, pa.ASM["currentStatus"]: "Mfg",
+    })
+    for n in range(1, lot_count + 1):
+        lots_of(glide).append({
+            "$rowID": f"lot-{n}", pa.LOT["assemblyRowId"]: "asm", pa.LOT["lotNumber"]: str(n),
+            pa.LOT["quantity"]: 5, pa.LOT["currentStatus"]: "Mfg", pa.LOT["createdBy"]: "first@x.com",
+        })
+    lots_of(glide).append({"$rowID": "other", pa.LOT["assemblyRowId"]: "asm-2", pa.LOT["quantity"]: 1})
+    return glide
+
+
+def publish_edit(glide, **change):
+    res = client_for(glide).post(f"/po-assemblies/{PO}/submit", json={
+        "user": "dev@x.com", "existingChanges": [{"key": "a:asm", **change}]})
+    assert res.status_code == 200
+    return res.json()["warnings"]
+
+
+def test_edit_is_copied_to_the_only_lot():
+    glide = existing_assembly_glide(1)
+    publish_edit(glide, quantity=9, partName="New", currentStatus="Sampling", dispatchDate="2026-12-31")
+    lot, other = lots_of(glide)
+    assert (lot[pa.LOT["quantity"]], lot[pa.LOT["partName"]]) == (9, "New")
+    assert (lot[pa.LOT["currentStatus"]], lot[pa.LOT["dispatchDate"]]) == ("Sampling", "2026-12-31")
+    assert (lot[pa.LOT["createdBy"]], lot[pa.LOT["lotNumber"]]) == ("first@x.com", "1")
+    assert other == {"$rowID": "other", pa.LOT["assemblyRowId"]: "asm-2", pa.LOT["quantity"]: 1}
+
+
+def test_removed_assembly_cancels_its_only_lot():
+    glide = existing_assembly_glide(1)
+    publish_edit(glide, remove=True)
+    assert lots_of(glide)[0][pa.LOT["currentStatus"]] == pa.CANCELLED_STATUS
+
+
+@pytest.mark.parametrize("lot_count", [0, 2])
+def test_edit_leaves_lots_alone_unless_there_is_exactly_one(lot_count):
+    glide = existing_assembly_glide(lot_count)
+    before = [dict(l) for l in lots_of(glide)]
+    warnings = publish_edit(glide, quantity=9)
+    assert lots_of(glide) == before
+    assert glide.tables[pa.ASSEMBLIES_TABLE][0][pa.ASM["quantity"]] == 9
+    assert any("E-1" in w and "Shipment Lot" in w for w in warnings) == (lot_count > 1)
+
+
+def test_lot_failure_does_not_fail_the_publish():
+    class LotsDown(FakeGlide):
+        async def mutate(self, mutations):
+            if any(m["tableName"] == pa.SHIPMENT_LOTS_TABLE for m in mutations):
+                raise RuntimeError("lots down")
+            return await super().mutate(mutations)
+
+    glide, mailer = LotsDown(submittable_items()), FakeMailer(enabled=True)
+    res = client_for(glide, mailer=mailer).post(f"/po-assemblies/{PO}/submit", json={"user": "dev@x.com"})
+    assert res.status_code == 200
+    assert any("P-100" in w and "Shipment Lot" in w and "lots down" in w for w in res.json()["warnings"])
+    assert glide.tables[pa.ASSEMBLIES_TABLE] and glide.tables[pa.PO_TABLE][0][pa.PO_ACCEPTED] is True
+    assert res.json()["emailSent"] is True

@@ -1155,6 +1155,118 @@ def batch_units(units):
     return batches
 
 
+# --- Shipment lots ----------------------------------------------------------------
+#
+# Every assembly has at least one row in Glide's Shipment Lot table. This section only reads the
+# units a publish has already written to the Assemblies table and copies their values to the lots;
+# nothing above depends on it, and a failure here never fails the publish.
+
+SHIPMENT_LOTS_TABLE = "native-table-79aedb50-b64f-4daf-9698-b0a55bbf87ed"
+LOT = {
+    "lotNumber": "Name",
+    "assemblyRowId": "Yt5WJ",
+    "quantity": "XdyH3",
+    "dispatchDate": "9PH8P",
+    "shipmentMode": "pAR0S",
+    "currentStatus": "wWAls",
+    "createdBy": "qe2GI",
+    "createdAt": "LO6J6",
+    "project": "hpvLU",
+    "partName": "0zYan",
+    "partNumber": "OxqJJ",
+}
+FIRST_LOT_NUMBER = "1"  # the Lot Number column is text
+# Columns a lot copies from its assembly
+LOT_COPIED_FIELDS = ("quantity", "dispatchDate", "shipmentMode", "currentStatus", "project", "partName", "partNumber")
+
+
+def lot_values(assembly_values):
+    """The lot columns for a set of Assemblies columns; columns a lot does not have are left out."""
+    return {LOT[key]: assembly_values[ASM[key]] for key in LOT_COPIED_FIELDS if ASM[key] in assembly_values}
+
+
+def new_lot_mutations(units, created_by, created_at):
+    """Lot 1 for every assembly created (standalone or new group). Child parts have no lots."""
+    mutations = []
+    for unit in units:
+        if unit["kind"] not in ("standalone", "group") or not unit.get("assemblyRowId"):
+            continue
+        # A new assembly's own row is its unit's first mutation
+        values = lot_values(unit["mutations"][0]["columnValues"])
+        values.update({
+            LOT["lotNumber"]: FIRST_LOT_NUMBER,
+            LOT["assemblyRowId"]: unit["assemblyRowId"],
+            LOT["createdAt"]: created_at,
+        })
+        if created_by:
+            values[LOT["createdBy"]] = created_by
+        mutations.append({"kind": "add-row-to-table", "tableName": SHIPMENT_LOTS_TABLE, "columnValues": values})
+    return mutations
+
+
+def edited_lot_values(units):
+    """{assembly row id: {"label", "values"}} for the existing assemblies whose lot columns were edited."""
+    edited = {}
+    for unit in units:
+        for m in unit["mutations"]:
+            if m["kind"] != "set-columns-in-row" or m["tableName"] != ASSEMBLIES_TABLE:
+                continue
+            values = lot_values(m["columnValues"])
+            if values:
+                entry = edited.setdefault(m["rowID"], {"label": unit["label"], "values": {}})
+                entry["values"].update(values)
+    return edited
+
+
+def edited_lot_mutations(edited, lots):
+    """
+    Copies edits to an assembly's lot when it has exactly one. Returns (mutations, labels of the
+    assemblies left alone because they have several lots, labels of those with no lot).
+    """
+    by_assembly = {}
+    for lot in lots:
+        by_assembly.setdefault(lot.get(LOT["assemblyRowId"]), []).append(lot)
+    mutations, several, without = [], [], []
+    for assembly_row_id, entry in edited.items():
+        own = by_assembly.get(assembly_row_id, [])
+        if len(own) != 1:
+            (several if own else without).append(entry["label"])
+            continue
+        mutations.append({
+            "kind": "set-columns-in-row", "tableName": SHIPMENT_LOTS_TABLE, "rowID": own[0]["$rowID"],
+            "columnValues": entry["values"],
+        })
+    return mutations, several, without
+
+
+async def write_shipment_lots(glide, units, created_by):
+    """Writes the lots for the units already published. Returns warnings; never raises."""
+    warnings = []
+    created_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    try:
+        new_lots = new_lot_mutations(units, created_by, created_at)
+        if new_lots:
+            await glide.mutate(new_lots)
+    except Exception as e:
+        logger.exception("po-assemblies shipment lots create failed")
+        labels = ", ".join(u["label"] for u in units if u["kind"] in ("standalone", "group"))
+        warnings.append(f"The assemblies were created, but adding their Shipment Lot failed. Check the Shipment Lots of {labels}: {e}")
+    try:
+        edited = edited_lot_values(units)
+        if edited:
+            mutations, several, without = edited_lot_mutations(edited, await glide.query(SHIPMENT_LOTS_TABLE))
+            if mutations:
+                await glide.mutate(mutations)
+            if several:
+                warnings.append(f"These assemblies have more than one Shipment Lot, so their Shipment Lots were not changed: {', '.join(several)}")
+            if without:
+                logger.warning("po-assemblies: edited assemblies without a Shipment Lot: %s", ", ".join(without))
+    except Exception as e:
+        logger.exception("po-assemblies shipment lots update failed")
+        warnings.append(f"The assemblies were updated, but updating their Shipment Lots failed: {e}")
+    return warnings
+
+
 # --- Routes -------------------------------------------------------------------
 
 router = APIRouter(prefix="/po-assemblies")
@@ -1552,6 +1664,9 @@ async def submit_po_assemblies(
             except httpx.HTTPError as e:
                 logger.exception("po-assemblies process rows / project visibility failed")
                 warnings.append(f"The assemblies were created, but adding their processes or showing the project failed: {e}")
+
+        if done:
+            warnings.extend(await write_shipment_lots(glide, done, submitted_by))
 
         email_sent, lead_emails_sent = False, 0
         if done and not failure:

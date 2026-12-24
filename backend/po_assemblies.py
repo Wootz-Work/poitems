@@ -88,9 +88,10 @@ DWG = {
     "currentStatus": "Sjgh3",
     "assemblyRowId": "fdWAC",
     "type": "kECjB",  # "Type - user": Assembly or Part
-    # Secure drawings store: the file id and file name of a drawing kept there (instead of a link in "drawing")
-    "fileId": "Ve8Lw",
-    "fileName": "7hMUO",
+    # Secure drawings store (live Wootz.Browser ids), instead of a link in "drawing":
+    "fileId": "DLw5c",  # DV shared fileId: the current file (what the viewer opens)
+    "fileName": "V6pwl",  # DV file name: the current file's name
+    "drawingFileId": "wW5J3",  # DV Drawing fileId: the row's original file (what "drawing" would have held)
 }
 DRAWING_TYPE_ASSEMBLY = "Assembly"
 DRAWING_TYPE_PART = "Part"
@@ -294,7 +295,8 @@ class SecureFilesUploader:
 
     async def upload_pdf(self, project, part_number, data, user=None):
         stored = await self.files.upload(f"{safe_file_name(part_number)}.pdf", data, user=user)
-        return {DWG["fileId"]: stored["fileId"], DWG["fileName"]: stored["fileName"]}
+        # A new row: its original file is also its current one.
+        return {DWG["drawingFileId"]: stored["fileId"], DWG["fileId"]: stored["fileId"], DWG["fileName"]: stored["fileName"]}
 
 
 _uploader = None

@@ -1157,7 +1157,8 @@ async def generate_missing_childpart_pdf(request: Request):
 
         # 3️⃣ Prepare Glide mutation (Drawing table) with the file
         file_columns = (
-            {"Ve8Lw": stored["fileId"], "7hMUO": stored["fileName"]}  # secure store: file id + file name
+            # secure store (live ids): DV Drawing fileId + DV shared fileId (a new row: the same file) + DV file name
+            {"wW5J3": stored["fileId"], "DLw5c": stored["fileId"], "V6pwl": stored["fileName"]}
             if stored else {"9iB5E": pdf_url}                          # Cloudinary: the drawing link
         )
         mutations = [

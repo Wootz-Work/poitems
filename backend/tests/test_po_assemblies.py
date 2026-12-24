@@ -97,7 +97,7 @@ class FakeSecureUploader:
     async def upload_pdf(self, project, part_number, data, user=None):
         assert data.startswith(b"%PDF")
         self.uploads.append((project, part_number, user))
-        return {pa.DWG["fileId"]: f"id-{part_number}", pa.DWG["fileName"]: f"{pa.safe_file_name(part_number)}.pdf"}
+        return {pa.DWG["drawingFileId"]: f"id-{part_number}", pa.DWG["fileId"]: f"id-{part_number}", pa.DWG["fileName"]: f"{pa.safe_file_name(part_number)}.pdf"}
 
 
 class FakeMailer:
@@ -885,6 +885,7 @@ def test_submit_with_secure_store_writes_file_ids_not_links():
     assert [(d[pa.DWG["fileId"]], d[pa.DWG["fileName"]]) for d in rows] == [
         ("id-P-100", "P-100.pdf"), ("id-Fasteners", "Fasteners.pdf"), ("id-B-1", "B-1.pdf"), ("id-N-1", "N-1.pdf"),
     ]
+    assert all(d[pa.DWG["drawingFileId"]] == d[pa.DWG["fileId"]] for d in rows)  # a new row: original = current
     assert all(pa.DWG["drawing"] not in d for d in rows)
     # The rest of the row is as before
     assert [d[pa.DWG["type"]] for d in rows] == ["Assembly", "Assembly", "Part", "Part"]
@@ -930,3 +931,19 @@ def test_get_uploader_uses_cloudinary_until_configured(monkeypatch):
     monkeypatch.setattr(pa, "_uploader", None)
     assert isinstance(pa.get_uploader(), pa.SecureFilesUploader)
     monkeypatch.setattr(pa, "_uploader", None)
+
+
+def test_secure_files_uploader_fills_the_live_dv_columns(monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("DV_FILES_URL", "https://files.test")
+    monkeypatch.setenv("DV_FILES_SECRET", "s")
+    uploader = pa.SecureFilesUploader()
+
+    async def fake_upload(file_name, data, user=None):
+        return {"fileId": "f-1", "fileName": file_name}
+
+    monkeypatch.setattr(uploader.files, "upload", fake_upload)
+    out = asyncio.run(uploader.upload_pdf("Proj", "B-1", b"%PDF-1.4"))
+    # DV Drawing fileId and DV shared fileId get the same file (a new row), DV file name its name; no link.
+    assert out == {"wW5J3": "f-1", "DLw5c": "f-1", "V6pwl": "B-1.pdf"}

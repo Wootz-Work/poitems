@@ -80,12 +80,24 @@ class FakeUploader:
         self.fail = fail
         self.uploads = []
 
-    async def upload_pdf(self, project, part_number, data):
+    async def upload_pdf(self, project, part_number, data, user=None):
         if self.fail:
             raise RuntimeError("cloudinary down")
         assert data.startswith(b"%PDF")
         self.uploads.append((project, part_number))
-        return f"https://files.test/{pa.safe_file_name(project)}/{pa.safe_file_name(part_number)}.pdf"
+        return {pa.DWG["drawing"]: f"https://files.test/{pa.safe_file_name(project)}/{pa.safe_file_name(part_number)}.pdf"}
+
+
+class FakeSecureUploader:
+    """Like SecureFilesUploader: the row gets a file id and name, no link."""
+
+    def __init__(self):
+        self.uploads = []
+
+    async def upload_pdf(self, project, part_number, data, user=None):
+        assert data.startswith(b"%PDF")
+        self.uploads.append((project, part_number, user))
+        return {pa.DWG["drawingFileId"]: f"id-{part_number}", pa.DWG["fileId"]: f"id-{part_number}", pa.DWG["fileName"]: f"{pa.safe_file_name(part_number)}.pdf"}
 
 
 class FakeMailer:
@@ -860,3 +872,78 @@ def test_lot_failure_does_not_fail_the_publish():
     assert any("P-100" in w and "Shipment Lot" in w and "lots down" in w for w in res.json()["warnings"])
     assert glide.tables[pa.ASSEMBLIES_TABLE] and glide.tables[pa.PO_TABLE][0][pa.PO_ACCEPTED] is True
     assert res.json()["emailSent"] is True
+
+
+# --- Secure drawings store ------------------------------------------------------------
+
+def test_submit_with_secure_store_writes_file_ids_not_links():
+    glide = FakeGlide(submittable_items())
+    uploader = FakeSecureUploader()
+    res = client_for(glide, uploader).post(f"/po-assemblies/{PO}/submit", json={"user": "dev@wootz.work"})
+    assert res.status_code == 200
+    rows = glide.tables[pa.DRAWINGS_TABLE]
+    assert [(d[pa.DWG["fileId"]], d[pa.DWG["fileName"]]) for d in rows] == [
+        ("id-P-100", "P-100.pdf"), ("id-Fasteners", "Fasteners.pdf"), ("id-B-1", "B-1.pdf"), ("id-N-1", "N-1.pdf"),
+    ]
+    assert all(d[pa.DWG["drawingFileId"]] == d[pa.DWG["fileId"]] for d in rows)  # a new row: original = current
+    assert all(pa.DWG["drawing"] not in d for d in rows)
+    # The rest of the row is as before
+    assert [d[pa.DWG["type"]] for d in rows] == ["Assembly", "Assembly", "Part", "Part"]
+    # Recorded as the person submitting
+    assert {u[2] for u in uploader.uploads} == {"dev@wootz.work"}
+
+
+def test_existing_secure_store_drawing_is_matched_by_file_name():
+    glide = FakeGlide(submittable_items())
+    glide.tables[pa.DRAWINGS_TABLE].append(
+        {"$rowID": "dw1", pa.DWG["project"]: "proj a", pa.DWG["partNumber"]: "fasteners",
+         pa.DWG["fileId"]: "id-old", pa.DWG["fileName"]: "B-1.pdf"}
+    )
+    uploader = FakeSecureUploader()
+    res = client_for(glide, uploader).post(f"/po-assemblies/{PO}/submit")
+    assert res.json()["drawingsCreated"] == 3
+    assert res.json()["drawingsUpdated"] == 1
+    existing = glide.tables[pa.DRAWINGS_TABLE][0]
+    assert existing[pa.DWG["fileId"]] == "id-old"  # the file is kept
+    assert ("Proj A", "B-1", None) not in uploader.uploads
+
+
+def test_file_name_number():
+    assert pa.file_name_number("B-1.pdf") == "B-1"
+    assert pa.file_name_number("A#2 rev?.PDF") == "A#2 rev?"
+    assert pa.file_name_number(None) == ""
+
+
+def test_old_link_still_matches_when_no_file_name():
+    row = {pa.DWG["project"]: "P", pa.DWG["partNumber"]: "Asm", pa.DWG["drawing"]: "https://x.test/B-1.pdf"}
+    assert pa.row_drawing_identity(row) == ("p", "asm", "b-1")
+    row[pa.DWG["fileName"]] = "C-2.pdf"  # the secure store's name wins
+    assert pa.row_drawing_identity(row) == ("p", "asm", "c-2")
+
+
+def test_get_uploader_uses_cloudinary_until_configured(monkeypatch):
+    monkeypatch.delenv("DV_FILES_URL", raising=False)
+    monkeypatch.delenv("DV_FILES_SECRET", raising=False)
+    monkeypatch.setattr(pa, "_uploader", None)
+    assert isinstance(pa.get_uploader(), pa.CloudinaryUploader)
+    monkeypatch.setenv("DV_FILES_URL", "https://files.test")
+    monkeypatch.setenv("DV_FILES_SECRET", "s")
+    monkeypatch.setattr(pa, "_uploader", None)
+    assert isinstance(pa.get_uploader(), pa.SecureFilesUploader)
+    monkeypatch.setattr(pa, "_uploader", None)
+
+
+def test_secure_files_uploader_fills_the_live_dv_columns(monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("DV_FILES_URL", "https://files.test")
+    monkeypatch.setenv("DV_FILES_SECRET", "s")
+    uploader = pa.SecureFilesUploader()
+
+    async def fake_upload(file_name, data, user=None):
+        return {"fileId": "f-1", "fileName": file_name}
+
+    monkeypatch.setattr(uploader.files, "upload", fake_upload)
+    out = asyncio.run(uploader.upload_pdf("Proj", "B-1", b"%PDF-1.4"))
+    # DV Drawing fileId and DV shared fileId get the same file (a new row), DV file name its name; no link.
+    assert out == {"wW5J3": "f-1", "DLw5c": "f-1", "V6pwl": "B-1.pdf"}

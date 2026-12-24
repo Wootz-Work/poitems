@@ -88,6 +88,10 @@ DWG = {
     "currentStatus": "Sjgh3",
     "assemblyRowId": "fdWAC",
     "type": "kECjB",  # "Type - user": Assembly or Part
+    # Secure drawings store (live Wootz.Browser ids), instead of a link in "drawing":
+    "fileId": "DLw5c",  # DV shared fileId: the current file (what the viewer opens)
+    "fileName": "V6pwl",  # DV file name: the current file's name
+    "drawingFileId": "wW5J3",  # DV Drawing fileId: the row's original file (what "drawing" would have held)
 }
 DRAWING_TYPE_ASSEMBLY = "Assembly"
 DRAWING_TYPE_PART = "Part"
@@ -266,7 +270,7 @@ class CloudinaryUploader:
             api_secret=os.getenv("CLOUDINARY_API_SECRET"),
         )
 
-    async def upload_pdf(self, project, part_number, data):
+    async def upload_pdf(self, project, part_number, data, user=None):
         import cloudinary.uploader
 
         result = await asyncio.to_thread(
@@ -277,16 +281,34 @@ class CloudinaryUploader:
             public_id=f"po-drawings/{safe_file_name(project)}/{safe_file_name(part_number)}.pdf",
             overwrite=True,
         )
-        return result["secure_url"]
+        # The column values the drawing row gets
+        return {DWG["drawing"]: result["secure_url"]}
+
+
+class SecureFilesUploader:
+    """Keeps the placeholder in the Wootz secure drawings store; the row gets its file id and name, no link."""
+
+    def __init__(self):
+        from dv_files import DvFilesUploader
+
+        self.files = DvFilesUploader()
+
+    async def upload_pdf(self, project, part_number, data, user=None):
+        stored = await self.files.upload(f"{safe_file_name(part_number)}.pdf", data, user=user)
+        # A new row: its original file is also its current one.
+        return {DWG["drawingFileId"]: stored["fileId"], DWG["fileId"]: stored["fileId"], DWG["fileName"]: stored["fileName"]}
 
 
 _uploader = None
 
 
 def get_uploader():
+    """The secure store when DV_FILES_URL and DV_FILES_SECRET are set, else Cloudinary (as before)."""
     global _uploader
     if _uploader is None:
-        _uploader = CloudinaryUploader()
+        from dv_files import dv_configured
+
+        _uploader = SecureFilesUploader() if dv_configured() else CloudinaryUploader()
     return _uploader
 
 
@@ -619,6 +641,11 @@ def drawing_file_number(url):
     return re.sub(r"\.pdf$", "", name, flags=re.IGNORECASE)
 
 
+def file_name_number(name):
+    """The drawing number a stored file's name gives: "B-1.pdf" -> "B-1" (a plain name, not a link)."""
+    return re.sub(r"\.pdf$", "", _text(name).strip(), flags=re.IGNORECASE)
+
+
 def drawing_identity(project, assembly_part_number, part_number):
     """A drawing is the project + the assembly's part number (its Part number column) + its own number."""
     return (_text(project).lower(), _text(assembly_part_number).lower(), _text(part_number).lower())
@@ -626,8 +653,9 @@ def drawing_identity(project, assembly_part_number, part_number):
 
 def row_drawing_identity(row):
     assembly = row.get(DWG["partNumber"])
-    # A drawing without a file is taken to be the assembly's own drawing
-    own = drawing_file_number(row.get(DWG["drawing"])) or assembly
+    # The drawing number is the file's name: the secure store's file name, else the old link's.
+    # A drawing without a file is taken to be the assembly's own drawing.
+    own = file_name_number(row.get(DWG["fileName"])) or drawing_file_number(row.get(DWG["drawing"])) or assembly
     return drawing_identity(row.get(DWG["project"]), assembly, own)
 
 
@@ -1046,7 +1074,7 @@ def plan_drawings(units, existing_rows):
             if key in seen:
                 continue
             seen.add(key)
-            job = {"spec": spec, "existingRowId": existing.get(key), "url": None}
+            job = {"spec": spec, "existingRowId": existing.get(key), "file": None}
             unit["drawingJobs"].append(job)
             if not job["existingRowId"]:
                 new_jobs.append(job)
@@ -1064,9 +1092,10 @@ def drawing_mutation(job, assembly_row_id):
         DWG["partNumber"]: spec["assemblyPartNumber"],
         DWG["project"]: spec["project"],
         DWG["partName"]: spec["partName"],
-        DWG["drawing"]: job["url"],
         DWG["type"]: spec["type"],
     })
+    # The placeholder file: a link in "drawing" (Cloudinary) or a file id + name (secure store)
+    values.update(job["file"] or {})
     if assembly_row_id:
         values[DWG["assemblyRowId"]] = assembly_row_id
     return {"kind": "add-row-to-table", "tableName": DRAWINGS_TABLE, "columnValues": values}
@@ -1534,14 +1563,14 @@ async def save_po_assemblies(po_row_id: str, request: Request, glide: GlideClien
 UPLOAD_CONCURRENCY = 4
 
 
-async def _upload_placeholders(uploader, jobs):
+async def _upload_placeholders(uploader, jobs, user=None):
     limit = asyncio.Semaphore(UPLOAD_CONCURRENCY)
 
     async def upload(job):
         spec = job["spec"]
         async with limit:
             data = await asyncio.to_thread(placeholder_pdf, spec["partNumber"], spec["partName"])
-            job["url"] = await uploader.upload_pdf(spec["project"], spec["partNumber"], data)
+            job["file"] = await uploader.upload_pdf(spec["project"], spec["partNumber"], data, user=user or None)
 
     await asyncio.gather(*(upload(job) for job in jobs))
 
@@ -1597,7 +1626,7 @@ async def submit_po_assemblies(
 
         new_jobs = plan_drawings(units, existing_drawings)
         try:
-            await _upload_placeholders(uploader, new_jobs)
+            await _upload_placeholders(uploader, new_jobs, user=submitted_by)
         except Exception as e:
             logger.exception("po-assemblies placeholder upload failed")
             return _error(502, f"Could not create the placeholder drawings, nothing was submitted: {e}")

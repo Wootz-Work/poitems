@@ -607,13 +607,6 @@ async def ocr_endpoint(request: Request):
             content={"error": f"Server error: {str(e)}"}
         )
 
-# Extracts Drawing number from File Name
-def extract_drawing_number(url: str):
-    if not url:
-        return ""
-    match = re.search(r"/([^/]+)\.pdf$", url, re.IGNORECASE)
-    return match.group(1) if match else ""
-
 # Updates the lastItem Number in glide Drawing table
 async def update_last_ocr_bom_item_direct(row_id: str, new_last_item: int):
     """Update lastOcrBomItem using direct rowID"""
@@ -704,24 +697,11 @@ async def fetch_drawings(request: Request):
             print("✅ Full response from Glide:", full_data)
             # ✅ Extract and filter rows manually
             all_rows = full_data[0]["rows"]
-            filtered = [
-                row for row in all_rows
-                if row.get("VQlMl") == project and row.get("nlHAO") == part_number
-            ]
+            # ✅ The project + part's rows, each with its drawingNumber: from the old Drawing link
+            #    (9iB5E), or the secure store's file name (V6pwl) for a row kept there (DLw5c)
+            filtered_trimmed = po_assemblies.bom_drawing_rows(all_rows, project, part_number, dv_configured())
+            print(f"✅ Filtered rows: {len(filtered_trimmed)} match")
 
-            print(f"✅ Filtered rows: {len(filtered)} match")
-            # ✅ Add extracted drawingNumber from drawing link
-            filtered_trimmed = [
-                {
-                    "project": row.get("VQlMl"),
-                    "partNumber": row.get("nlHAO"),
-                    "partName": row.get("Name"),
-                    "drawingLink": row.get("9iB5E"),
-                    "drawingNumber": extract_drawing_number(row.get("9iB5E"))
-                }
-                for row in filtered
-            ]
-        
             return {"rows": filtered_trimmed}
         
         except Exception:

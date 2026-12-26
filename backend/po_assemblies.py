@@ -659,6 +659,54 @@ def row_drawing_identity(row):
     return drawing_identity(row.get(DWG["project"]), assembly, own)
 
 
+# --- BOM tool (/fetch-drawings in main.py) --------------------------------------------
+
+def link_drawing_number(url):
+    """The BOM tool's drawing number from an old Drawing link: ".../B%201.pdf" -> "B%201" (left URL-encoded)."""
+    if not url:
+        return ""
+    match = re.search(r"/([^/]+)\.pdf$", str(url), re.IGNORECASE)
+    return match.group(1) if match else ""
+
+
+def bom_drawing_entry(row, dv_on):
+    """
+    One All drawings row as the BOM tool lists it. The page only reads drawingNumber, and runs
+    decodeURIComponent on it, so a name is sent URL-encoded like the old link's file name.
+
+    A row in the secure drawings store (DV shared fileId) is named by its DV file name: always when
+    it has no old Drawing link (before, it was listed with no name), and in place of the old link
+    once the store is switched on (dv_on). Otherwise the old link's name, as before.
+    No file-service link is made here; the file id is passed on as is.
+    """
+    from urllib.parse import quote
+
+    link = row.get(DWG["drawing"])
+    file_id = _text(row.get(DWG["fileId"]))
+    name = file_name_number(row.get(DWG["fileName"]))
+    if file_id and name and (dv_on or not _text(link)):
+        number = quote(name, safe="")
+    else:
+        number = link_drawing_number(link)
+    return {
+        "project": row.get(DWG["project"]),
+        "partNumber": row.get(DWG["partNumber"]),
+        "partName": row.get(DWG["partName"]),
+        "drawingLink": link,
+        "drawingNumber": number,
+        "fileId": file_id or None,
+    }
+
+
+def bom_drawing_rows(rows, project, part_number, dv_on):
+    """The project + part's All drawings rows for the BOM tool (exact match, as before)."""
+    return [
+        bom_drawing_entry(row, dv_on)
+        for row in rows
+        if row.get(DWG["project"]) == project and row.get(DWG["partNumber"]) == part_number
+    ]
+
+
 def load_existing(projects, assemblies, children, drawings):
     """
     What is already in the PO's projects: standalone assemblies, and the children of package

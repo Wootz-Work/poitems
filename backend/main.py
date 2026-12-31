@@ -16,6 +16,7 @@ import json
 import cloudinary
 import cloudinary.uploader
 import po_assemblies
+from dv_files import DvFilesUploader, dv_configured
 
 
 # Configure logging
@@ -606,13 +607,6 @@ async def ocr_endpoint(request: Request):
             content={"error": f"Server error: {str(e)}"}
         )
 
-# Extracts Drawing number from File Name
-def extract_drawing_number(url: str):
-    if not url:
-        return ""
-    match = re.search(r"/([^/]+)\.pdf$", url, re.IGNORECASE)
-    return match.group(1) if match else ""
-
 # Updates the lastItem Number in glide Drawing table
 async def update_last_ocr_bom_item_direct(row_id: str, new_last_item: int):
     """Update lastOcrBomItem using direct rowID"""
@@ -703,24 +697,11 @@ async def fetch_drawings(request: Request):
             print("✅ Full response from Glide:", full_data)
             # ✅ Extract and filter rows manually
             all_rows = full_data[0]["rows"]
-            filtered = [
-                row for row in all_rows
-                if row.get("VQlMl") == project and row.get("nlHAO") == part_number
-            ]
+            # ✅ The project + part's rows, each with its drawingNumber: from the old Drawing link
+            #    (9iB5E), or the secure store's file name (V6pwl) for a row kept there (DLw5c)
+            filtered_trimmed = po_assemblies.bom_drawing_rows(all_rows, project, part_number, dv_configured())
+            print(f"✅ Filtered rows: {len(filtered_trimmed)} match")
 
-            print(f"✅ Filtered rows: {len(filtered)} match")
-            # ✅ Add extracted drawingNumber from drawing link
-            filtered_trimmed = [
-                {
-                    "project": row.get("VQlMl"),
-                    "partNumber": row.get("nlHAO"),
-                    "partName": row.get("Name"),
-                    "drawingLink": row.get("9iB5E"),
-                    "drawingNumber": extract_drawing_number(row.get("9iB5E"))
-                }
-                for row in filtered
-            ]
-        
             return {"rows": filtered_trimmed}
         
         except Exception:
@@ -1121,30 +1102,45 @@ async def generate_missing_childpart_pdf(request: Request):
         pdf.output(pdf_file_path)
 
 
-        # 2️⃣ Upload PDF to Cloudinary
+        # 2️⃣ Store the PDF: in the Wootz secure drawings store when DV_FILES_URL and DV_FILES_SECRET
+        #    are set (the row gets its file id + name), else on Cloudinary (the row gets the link), as before
+        pdf_url, stored = None, None
         try:
-            with open(pdf_file_path, "rb") as file:
-                upload_result = cloudinary.uploader.upload(
-                    file,
-                    resource_type="raw",               # Required for PDF
-                    public_id=f"missing-pdfs/{matched_part}",  # File name will be included
-                    overwrite=True
+            if dv_configured():
+                with open(pdf_file_path, "rb") as file:
+                    data = file.read()
+                stored = await DvFilesUploader().upload(
+                    f"{matched_part}.pdf", data, user=payload.get("user") or None
                 )
-                pdf_url = upload_result["secure_url"]
-                print(f"✅ PDF uploaded to Cloudinary: {pdf_url}")
-                
-        except Exception as cloudinary_error:
-            print(f"❌ Cloudinary upload failed: {cloudinary_error}")
-            # Clean up temp file on Cloudinary error
+                print(f"✅ PDF stored in the secure drawings store: {stored['fileId']}")
+            else:
+                with open(pdf_file_path, "rb") as file:
+                    upload_result = cloudinary.uploader.upload(
+                        file,
+                        resource_type="raw",               # Required for PDF
+                        public_id=f"missing-pdfs/{matched_part}",  # File name will be included
+                        overwrite=True
+                    )
+                    pdf_url = upload_result["secure_url"]
+                    print(f"✅ PDF uploaded to Cloudinary: {pdf_url}")
+
+        except Exception as upload_error:
+            print(f"❌ PDF upload failed: {upload_error}")
+            # Clean up temp file on upload error
             if os.path.exists(pdf_file_path):
                 os.remove(pdf_file_path)
-            raise Exception(f"Failed to upload PDF to Cloudinary: {str(cloudinary_error)}")
+            raise Exception(f"Failed to upload PDF: {str(upload_error)}")
 
         # Clean up temp file after successful upload
         if os.path.exists(pdf_file_path):
             os.remove(pdf_file_path)
 
-        # 3️⃣ Prepare Glide mutation (Drawing table) with Cloudinary URL
+        # 3️⃣ Prepare Glide mutation (Drawing table) with the file
+        file_columns = (
+            # secure store (live ids): DV Drawing fileId + DV shared fileId (a new row: the same file) + DV file name
+            {"wW5J3": stored["fileId"], "DLw5c": stored["fileId"], "V6pwl": stored["fileName"]}
+            if stored else {"9iB5E": pdf_url}                          # Cloudinary: the drawing link
+        )
         mutations = [
             {
                 "kind": "add-row-to-table",
@@ -1152,7 +1148,7 @@ async def generate_missing_childpart_pdf(request: Request):
                 "columnValues": {
                     "VQlMl": project,         # Project column
                     "nlHAO": part_number,     # Part number column
-                    "9iB5E": pdf_url          # Assuming 9iB5E is the drawing link column
+                    **file_columns,
                 }
             }
         ]
@@ -1174,8 +1170,9 @@ async def generate_missing_childpart_pdf(request: Request):
 
         return {
             "success": True,
-            "message": "PDF uploaded to Cloudinary and URL saved in Glide Drawing Table",
+            "message": "PDF stored and saved in Glide Drawing Table",
             "pdf_url": pdf_url,
+            "file_id": stored["fileId"] if stored else None,
             "glide_response": result
         }
 

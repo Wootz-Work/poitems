@@ -653,10 +653,14 @@ def drawing_identity(project, assembly_part_number, part_number):
 
 def row_drawing_identity(row):
     assembly = row.get(DWG["partNumber"])
-    # The drawing number is the file's name: the secure store's file name, else the old link's.
-    # A drawing without a file is taken to be the assembly's own drawing.
-    own = file_name_number(row.get(DWG["fileName"])) or drawing_file_number(row.get(DWG["drawing"])) or assembly
-    return drawing_identity(row.get(DWG["project"]), assembly, own)
+    # The drawing number is the old link's file name, exactly as before (a migrated row keeps it even when its
+    # stored file name is a later update's). A row with no link (kept only in the secure store) is the assembly's
+    # own drawing when it is typed Assembly (as a row without a file always was), else its stored file's name
+    # (placeholders are stored as "<drawing number>.pdf"). A drawing without either is the assembly's own.
+    own = drawing_file_number(row.get(DWG["drawing"]))
+    if not own and _text(row.get(DWG["type"])).strip().lower() != DRAWING_TYPE_ASSEMBLY.lower():
+        own = file_name_number(row.get(DWG["fileName"]))
+    return drawing_identity(row.get(DWG["project"]), assembly, own or assembly)
 
 
 # --- BOM tool (/fetch-drawings in main.py) --------------------------------------------
@@ -674,9 +678,10 @@ def bom_drawing_entry(row, dv_on):
     One All drawings row as the BOM tool lists it. The page only reads drawingNumber, and runs
     decodeURIComponent on it, so a name is sent URL-encoded like the old link's file name.
 
-    A row in the secure drawings store (DV shared fileId) is named by its DV file name: always when
-    it has no old Drawing link (before, it was listed with no name), and in place of the old link
-    once the store is switched on (dv_on). Otherwise the old link's name, as before.
+    A row with an old Drawing link is named by the link's file name, as before (switch on or off: a
+    migrated row's stored name can be a later update's, which is not the drawing number Glide uses).
+    A row kept only in the secure drawings store (DV shared fileId, no link) is named by its DV file
+    name (before, it was listed with no name). dv_on is kept for the caller and no longer changes this.
     No file-service link is made here; the file id is passed on as is.
     """
     from urllib.parse import quote
@@ -684,7 +689,7 @@ def bom_drawing_entry(row, dv_on):
     link = row.get(DWG["drawing"])
     file_id = _text(row.get(DWG["fileId"]))
     name = file_name_number(row.get(DWG["fileName"]))
-    if file_id and name and (dv_on or not _text(link)):
+    if file_id and name and not _text(link):
         number = quote(name, safe="")
     else:
         number = link_drawing_number(link)

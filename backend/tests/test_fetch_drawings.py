@@ -60,11 +60,12 @@ def test_secure_store_only_row_is_named_by_its_file_name(dv_on):
     assert entry["drawingLink"] is None  # no file-service link is made
 
 
-def test_row_with_both_keeps_the_old_link_until_switched_on():
+@pytest.mark.parametrize("dv_on", [False, True])
+def test_row_with_both_keeps_the_old_links_number_switch_on_or_off(dv_on):
+    # A migrated row's stored name is its latest update's ("B-1 rev2"), not the drawing number Glide uses.
     row = drawing_row(link="https://x.test/B-1.pdf", file_id="f-2", name="B-1 rev2.pdf")
-    assert pa.bom_drawing_entry(row, dv_on=False)["drawingNumber"] == "B-1"
-    assert pa.bom_drawing_entry(row, dv_on=True)["drawingNumber"] == "B-1%20rev2"  # the current file
-    assert pa.bom_drawing_entry(row, dv_on=True)["fileId"] == "f-2"
+    assert pa.bom_drawing_entry(row, dv_on)["drawingNumber"] == "B-1"
+    assert pa.bom_drawing_entry(row, dv_on)["fileId"] == "f-2"
 
 
 def test_file_id_without_a_name_falls_back_to_the_link():
@@ -149,5 +150,6 @@ def test_fetch_drawings_lists_secure_store_rows(main, monkeypatch):
 
     monkeypatch.setenv("DV_FILES_URL", "https://files.test")
     monkeypatch.setenv("DV_FILES_SECRET", "s")
+    monkeypatch.setenv("DV_FILES_USER", "robot@wootz.work")
     out = fetch(main, monkeypatch, rows)
-    assert [r["drawingNumber"] for r in out] == ["B-1%20top", "PCR-2%20child", "B-2%20rev2"]
+    assert [r["drawingNumber"] for r in out] == ["B-1%20top", "PCR-2%20child", "B-2"]

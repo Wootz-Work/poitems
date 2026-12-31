@@ -82,3 +82,41 @@ def test_needs_url_and_secret(monkeypatch):
     assert not dv_files.dv_configured()
     with pytest.raises(dv_files.DvFilesError):
         dv_files.DvFilesUploader()
+
+
+def test_needs_an_allowed_default_user_to_switch_on(monkeypatch):
+    monkeypatch.setenv("DV_FILES_URL", "https://files.test")
+    monkeypatch.setenv("DV_FILES_SECRET", "s")
+    for user in ("", "robot@example.com", "@wootz.work"):
+        monkeypatch.setenv("DV_FILES_USER", user)
+        assert not dv_files.dv_configured(), user
+    monkeypatch.setenv("DV_FILES_USER", "Robot@Wootz.work")
+    assert dv_files.dv_configured()
+
+
+@pytest.mark.parametrize("user,recorded", [
+    ("Dev@Wootz.work", "dev@wootz.work"),
+    ("buyer@customer.com", "robot@wootz.work"),   # the server would refuse them: the PO submit must still go through
+    ("not an email", "robot@wootz.work"),
+    (None, "robot@wootz.work"),
+])
+def test_submitters_the_server_would_refuse_are_recorded_as_the_default_user(user, recorded):
+    seen = []
+
+    def handler(request):
+        if request.url.path == "/api/uploads":
+            seen.append(json.loads(request.content)["uploadedBy"])
+            return httpx.Response(200, json={"fileId": "f", "uploadUrl": "https://bucket.test/p", "headers": {}})
+        if request.url.host == "bucket.test":
+            return httpx.Response(200)
+        return httpx.Response(200, json={"fileId": "f", "name": "x.pdf"})
+
+    asyncio.run(make(handler).upload("x.pdf", b"%PDF", user=user))
+    assert seen == [recorded]
+
+
+def test_no_allowed_user_at_all_is_refused_before_any_call():
+    uploader = dv_files.DvFilesUploader(base_url="https://files.test/", secret="sek", default_user="",
+                                        transport=httpx.MockTransport(lambda r: pytest.fail("no call")))
+    with pytest.raises(dv_files.DvFilesError, match="wootz.work"):
+        asyncio.run(uploader.upload("x.pdf", b"%PDF", user="buyer@customer.com"))

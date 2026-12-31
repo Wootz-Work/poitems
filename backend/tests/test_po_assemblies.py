@@ -917,8 +917,22 @@ def test_file_name_number():
 def test_old_link_still_matches_when_no_file_name():
     row = {pa.DWG["project"]: "P", pa.DWG["partNumber"]: "Asm", pa.DWG["drawing"]: "https://x.test/B-1.pdf"}
     assert pa.row_drawing_identity(row) == ("p", "asm", "b-1")
-    row[pa.DWG["fileName"]] = "C-2.pdf"  # the secure store's name wins
-    assert pa.row_drawing_identity(row) == ("p", "asm", "c-2")
+    # A migrated row whose stored name is a later update's keeps the old link's number (as before this change).
+    row[pa.DWG["fileName"]] = "B-1 GA revB.pdf"
+    assert pa.row_drawing_identity(row) == ("p", "asm", "b-1")
+
+
+@pytest.mark.parametrize("row_type,name,own", [
+    ("Part", "C-2.pdf", "c-2"),           # a placeholder stored without a link: its "<drawing number>.pdf"
+    ("Part", "", "asm"),                  # no file name either: the assembly's own (as before)
+    ("Assembly", "GA rev2.pdf", "asm"),   # an assembly drawing uploaded in the viewer: the assembly's own (as before)
+    ("Assembly", "Asm.pdf", "asm"),       # this service's own assembly placeholder, stored
+    ("", "C-2.pdf", "c-2"),
+])
+def test_rows_without_a_link_are_named_by_type_then_stored_name(row_type, name, own):
+    row = {pa.DWG["project"]: "P", pa.DWG["partNumber"]: "Asm", pa.DWG["type"]: row_type,
+           pa.DWG["fileId"]: "f-1", pa.DWG["fileName"]: name}
+    assert pa.row_drawing_identity(row) == ("p", "asm", own)
 
 
 def test_get_uploader_uses_cloudinary_until_configured(monkeypatch):
@@ -928,6 +942,10 @@ def test_get_uploader_uses_cloudinary_until_configured(monkeypatch):
     assert isinstance(pa.get_uploader(), pa.CloudinaryUploader)
     monkeypatch.setenv("DV_FILES_URL", "https://files.test")
     monkeypatch.setenv("DV_FILES_SECRET", "s")
+    monkeypatch.delenv("DV_FILES_USER", raising=False)
+    monkeypatch.setattr(pa, "_uploader", None)
+    assert isinstance(pa.get_uploader(), pa.CloudinaryUploader)  # no DV_FILES_USER: still off
+    monkeypatch.setenv("DV_FILES_USER", "robot@wootz.work")
     monkeypatch.setattr(pa, "_uploader", None)
     assert isinstance(pa.get_uploader(), pa.SecureFilesUploader)
     monkeypatch.setattr(pa, "_uploader", None)

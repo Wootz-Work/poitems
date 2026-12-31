@@ -7,10 +7,11 @@ Server to server only: the secret never reaches a browser. Three calls:
   2. PUT  the bytes to that link        (straight into the private bucket)
   3. POST {base}/api/uploads/complete  -> the server checks the bytes and marks the file ready to view
 
-Env (both needed, or the old Cloudinary upload is used):
+Env (all three needed, or the old Cloudinary upload is used):
   DV_FILES_URL      the server's base URL, e.g. https://files.example.com
   DV_FILES_SECRET   this service's own secret for that server
-  DV_FILES_USER     who the upload is recorded as when the request names no one (an @wootz.work address)
+  DV_FILES_USER     who the upload is recorded as when the request names no one, or someone the server
+                    does not accept (only @wootz.work addresses are): an @wootz.work address
 """
 import os
 
@@ -23,8 +24,17 @@ def _env(name):
     return os.getenv(name, "").strip()
 
 
+ALLOWED_DOMAIN = "@wootz.work"  # the only addresses the server records as an uploader
+
+
+def _allowed(email):
+    email = (email or "").strip().lower()
+    return email.endswith(ALLOWED_DOMAIN) and email.count("@") == 1 and len(email) > len(ALLOWED_DOMAIN)
+
+
 def dv_configured():
-    return bool(_env("DV_FILES_URL") and _env("DV_FILES_SECRET"))
+    # DV_FILES_USER too: the BOM tool never names a user, so without it every missing child-part PDF would fail.
+    return bool(_env("DV_FILES_URL") and _env("DV_FILES_SECRET") and _allowed(_env("DV_FILES_USER")))
 
 
 class DvFilesError(RuntimeError):
@@ -54,9 +64,13 @@ class DvFilesUploader:
 
     async def upload(self, file_name, data, user=None, content_type="application/pdf"):
         """Returns {"fileId": ..., "fileName": ...} once the file is stored and checked."""
-        uploaded_by = (user or self.default_user or "").strip().lower()
-        if not uploaded_by:
-            raise DvFilesError("No user for the upload: pass one or set DV_FILES_USER")
+        # A submitter the server would refuse (not @wootz.work, or no address) is recorded as DV_FILES_USER, so
+        # their PO submit still goes through.
+        uploaded_by = (user or "").strip().lower()
+        if not _allowed(uploaded_by):
+            uploaded_by = self.default_user.strip().lower()
+        if not _allowed(uploaded_by):
+            raise DvFilesError("No @wootz.work user for the upload: pass one or set DV_FILES_USER")
         async with httpx.AsyncClient(timeout=TIMEOUT_S, transport=self.transport) as client:
             slot = await self._api(
                 client, "/api/uploads", {"fileName": file_name, "size": len(data), "uploadedBy": uploaded_by}
